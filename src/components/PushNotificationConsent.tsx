@@ -1,19 +1,19 @@
-'use client';
+"use client";
 
-import { useState, useEffect } from 'react';
-import { messaging } from '@/lib/firebase/client';
-import { getToken } from 'firebase/messaging';
-import { savePushTokenAction } from '@/app/actions/notifications';
+import { useState, useEffect } from "react";
+import { messaging } from "@/lib/firebase/client";
+import { getToken } from "firebase/messaging";
+import { savePushTokenAction } from "@/app/actions/notifications";
 
-export default function PushNotificationConsent({ t }: { t: any }) {
-    const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>('default');
+export default function PushNotificationConsent() {
+    const [permission, setPermission] = useState<NotificationPermission | "unsupported">("default");
     const [isLoading, setIsLoading] = useState(false);
     const [isSuccess, setIsSuccess] = useState(false);
 
     useEffect(() => {
-        if (typeof window !== 'undefined') {
-            if (!('Notification' in window)) {
-                setPermission('unsupported');
+        if (typeof window !== "undefined") {
+            if (!("Notification" in window)) {
+                setPermission("unsupported");
             } else {
                 setPermission(Notification.permission);
             }
@@ -21,37 +21,48 @@ export default function PushNotificationConsent({ t }: { t: any }) {
     }, []);
 
     const handleEnable = async () => {
-        if (!messaging || permission === 'unsupported') return;
+        if (!messaging || permission === "unsupported") return;
 
         setIsLoading(true);
         try {
             const status = await Notification.requestPermission();
             setPermission(status);
 
-            if (status === 'granted') {
+            if (status === "granted") {
+                const params = new URLSearchParams({
+                    apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || "",
+                    projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || "",
+                    messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || "",
+                    appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID || "",
+                });
+
+                // Register under dedicated FCM sub-scope so it does not overwrite /sw.js at root scope '/'
                 const swRegistration = await navigator.serviceWorker.register(
-                    `/firebase-messaging-sw.js?apiKey=${encodeURIComponent(process.env.NEXT_PUBLIC_FIREBASE_API_KEY || '')}&projectId=${encodeURIComponent(process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || '')}&messagingSenderId=${encodeURIComponent(process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || '')}&appId=${encodeURIComponent(process.env.NEXT_PUBLIC_FIREBASE_APP_ID || '')}`
+                    `/firebase-messaging-sw.js?${params.toString()}`,
+                    { scope: "/firebase-cloud-messaging-push-scope" }
                 );
 
                 const token = await getToken(messaging, {
                     vapidKey: process.env.NEXT_PUBLIC_FIREBASE_VAPID_KEY,
-                    serviceWorkerRegistration: swRegistration
+                    serviceWorkerRegistration: swRegistration,
                 });
 
                 if (token) {
-                    await savePushTokenAction(token);
-                    setIsSuccess(true);
+                    const res = await savePushTokenAction(token);
+                    if (res.success) {
+                        setIsSuccess(true);
+                    }
                 }
             }
         } catch (error) {
-            console.error('Push consent error:', error);
+            console.error("Push consent error:", error);
         } finally {
             setIsLoading(false);
         }
     };
 
-    if (permission === 'denied') return null;
-    if (permission === 'unsupported') return null;
+    if (permission === "denied") return null;
+    if (permission === "unsupported") return null;
 
     return (
         <section className="bg-gradient-to-br from-blue-600 to-indigo-700 p-6 rounded-3xl shadow-xl text-white relative overflow-hidden group">
@@ -61,7 +72,9 @@ export default function PushNotificationConsent({ t }: { t: any }) {
 
             <div className="relative z-10 flex flex-col sm:flex-row items-center gap-6">
                 <div className="flex-1 space-y-2">
-                    <h3 className="text-xl font-black">{isSuccess ? "Notifications Active!" : "Never misses a prayer"}</h3>
+                    <h3 className="text-xl font-black">
+                        {isSuccess ? "Notifications Active!" : "Never miss a prayer"}
+                    </h3>
                     <p className="text-sm opacity-90 font-medium max-w-md">
                         {isSuccess
                             ? "We'll notify you when someone intercedes for your requests."

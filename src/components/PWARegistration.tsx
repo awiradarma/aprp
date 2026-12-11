@@ -1,26 +1,30 @@
-'use client';
+"use client";
 
-import { useEffect } from 'react';
+import { useEffect } from "react";
 
 export default function PWARegistration() {
     useEffect(() => {
-        if ('serviceWorker' in navigator && window.location.hostname !== 'localhost') {
-            window.addEventListener('load', () => {
-                navigator.serviceWorker.register('/sw.js').then(
-                    (registration) => {
-                        console.log('SW registered: ', registration);
-                    },
-                    (registrationError) => {
-                        console.log('SW registration failed: ', registrationError);
-                    }
-                );
+        const registerSw = () => {
+            navigator.serviceWorker.register("/sw.js").catch((registrationError: unknown) => {
+                console.error("SW registration failed:", registrationError);
             });
+        };
+
+        if ("serviceWorker" in navigator && window.location.hostname !== "localhost") {
+            if (document.readyState === "complete") {
+                registerSw();
+            } else {
+                window.addEventListener("load", registerSw);
+            }
         }
 
-        // Clear app badge if supported when user enters the app
-        if ('clearAppBadge' in navigator) {
-            (navigator as any).clearAppBadge().catch((err: any) => console.error(err));
+        if ("clearAppBadge" in navigator && typeof navigator.clearAppBadge === "function") {
+            navigator.clearAppBadge().catch((err: unknown) => console.error(err));
         }
+
+        return () => {
+            window.removeEventListener("load", registerSw);
+        };
     }, []);
 
     return null;

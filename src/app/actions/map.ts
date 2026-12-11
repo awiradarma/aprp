@@ -1,30 +1,42 @@
 "use server";
 import { adminDb } from "@/lib/firebase/server";
+import type { PrayerDoc } from "@/lib/types";
 
-export async function fetchMapPrayers() {
+export interface MapPrayerMarker {
+    id: string;
+    geohash: string;
+    lat: number;
+    lon: number;
+    text: string;
+}
+
+export async function fetchMapPrayers(): Promise<MapPrayerMarker[]> {
     try {
-        // Only fetch prayers that have geohashes
-        // Usually, you'd do a prefix match on geohash here for a specific viewport
-        // but for the global map overview, we'll fetch recently geocoded prayers
-        const prayersSnapshot = await (adminDb.collection("prayers") as any)
+        const prayersSnapshot = await adminDb
+            .collection("prayers")
             .where("visibility", "==", "public")
             .where("moderation.status", "==", "clean")
             .orderBy("createdAt", "desc")
             .limit(500)
             .get();
 
-        const markers: { id: string, geohash: string, lat: number, lon: number, text: string }[] = [];
+        const markers: MapPrayerMarker[] = [];
 
-        prayersSnapshot.docs.forEach((doc: any) => {
-            const data = doc.data();
-            if (data.geohash && data.jitteredCoords) {
+        prayersSnapshot.docs.forEach((doc) => {
+            const data = doc.data() as Partial<PrayerDoc> | undefined;
+            if (
+                data &&
+                data.geohash &&
+                typeof data.jitteredCoords?.lat === "number" &&
+                typeof data.jitteredCoords?.lon === "number"
+            ) {
+                const text = data.text ?? "";
                 markers.push({
                     id: doc.id,
                     geohash: data.geohash,
                     lat: data.jitteredCoords.lat,
                     lon: data.jitteredCoords.lon,
-                    // Limit text length to avoid giant popups
-                    text: data.text.length > 50 ? data.text.substring(0, 50) + "..." : data.text,
+                    text: text.length > 50 ? text.substring(0, 50) + "..." : text,
                 });
             }
         });

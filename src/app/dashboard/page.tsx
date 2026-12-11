@@ -4,38 +4,63 @@ import { getOrCreateRecoveryCode } from "../actions/recovery";
 import Link from "next/link";
 import { getTranslations, type Language } from "@/lib/i18n";
 import PushNotificationConsent from "@/components/PushNotificationConsent";
+import { getStubUserId } from "@/lib/session";
+import { calculatePrayerInsights } from "@/lib/insights";
+import { isPrayerAnswered, type IntercessionDoc, type PrayerDoc, type PrayerWithId } from "@/lib/types";
 
 export default async function DashboardPage(props: { searchParams: Promise<{ tag?: string }> }) {
     const searchParams = await props.searchParams;
     const activeTag = searchParams.tag;
 
     const cookieStore = await cookies();
-    const uuid = cookieStore.get("stub_user_id")?.value;
+    const uuid = await getStubUserId();
     const lang = (cookieStore.get("lang")?.value ?? "en") as Language;
     const t = getTranslations(lang);
 
     if (!uuid) return <div className="p-8 text-center text-red-500">Not authenticated.</div>;
 
-    const recoveryCode = await getOrCreateRecoveryCode();
+    const [recoveryCode, prayersQuery, intercessionsQuery] = await Promise.all([
+        getOrCreateRecoveryCode(),
+        adminDb.collection("prayers").where("requesterId", "==", uuid).get(),
+        adminDb.collection("user_intercessions").where("userId", "==", uuid).get(),
+    ]);
 
-    const prayersQuery = await adminDb.collection("prayers").where("requesterId", "==", uuid).get();
-    let submittedPrayers = prayersQuery.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
+    const allSubmittedPrayers: PrayerWithId[] = prayersQuery.docs.map((doc) => ({
+        id: doc.id,
+        ...(doc.data() as unknown as PrayerDoc),
+    }));
+
+    // Compute insights across ALL of the user's prayers (not distorted by active tag filter)
+    const insights = calculatePrayerInsights(allSubmittedPrayers);
 
     // Extract all unique tags
-    const allTags = Array.from(new Set(submittedPrayers.flatMap(p => p.tags || []))).sort();
+    const allTags = Array.from(new Set(allSubmittedPrayers.flatMap((p) => p.tags || []))).sort();
 
-    if (activeTag) {
-        submittedPrayers = submittedPrayers.filter(p => p.tags?.includes(activeTag));
-    }
+    const submittedPrayers = activeTag
+        ? allSubmittedPrayers.filter((p) => p.tags?.includes(activeTag))
+        : allSubmittedPrayers;
 
-    const intercessionsQuery = await adminDb.collection("user_intercessions").where("userId", "==", uuid).get();
-    const intercessionDocs = intercessionsQuery.docs.map(doc => doc.data() as { prayerId: string });
+    // Batch-fetch interceded prayers to avoid N+1 queries and enforce privacy on private prayers
+    const intercessionPrayerIds = Array.from(
+        new Set(
+            intercessionsQuery.docs
+                .map((doc) => (doc.data() as unknown as Partial<IntercessionDoc>)?.prayerId)
+                .filter((id): id is string => Boolean(id))
+        )
+    );
 
-    const intercededPrayers = [];
-    for (const intercession of intercessionDocs) {
-        const prayerDoc = await adminDb.collection("prayers").doc(intercession.prayerId).get();
-        if (prayerDoc.exists) {
-            intercededPrayers.push({ id: intercession.prayerId, ...prayerDoc.data() as any });
+    const intercededPrayers: PrayerWithId[] = [];
+    if (intercessionPrayerIds.length > 0) {
+        const prayerRefs = intercessionPrayerIds.map((id) => adminDb.collection("prayers").doc(id));
+        const prayerDocs = await adminDb.getAll(...prayerRefs);
+        for (const prayerDoc of prayerDocs) {
+            if (!prayerDoc.exists) continue;
+            const data = prayerDoc.data() as unknown as PrayerDoc;
+            // Privacy guard: never leak private/shadowed prayer text to non-owners
+            if (data.visibility === "private" && data.requesterId !== uuid) {
+                continue;
+            }
+            intercededPrayers.push({ id: prayerDoc.id, ...data });
         }
     }
 
@@ -73,22 +98,22 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
                     </div>
                 </section>
 
-                <PushNotificationConsent t={t} />
+                <PushNotificationConsent />
 
                 {/* Tag Filters */}
                 {allTags.length > 0 && (
                     <section className="flex flex-wrap gap-2 items-center">
                         <Link
                             href="/dashboard"
-                            className={`px-4 py-2 rounded-full text-xs font-bold border transition-all ${!activeTag ? 'bg-blue-600 text-white border-blue-600 shadow-md' : 'bg-white text-gray-400 border-gray-100 hover:border-blue-200'}`}
+                            className={`px-4 py-2 rounded-full text-xs font-bold border transition-all ${!activeTag ? "bg-blue-600 text-white border-blue-600 shadow-md" : "bg-white text-gray-400 border-gray-100 hover:border-blue-200"}`}
                         >
                             All
                         </Link>
-                        {allTags.map(tag => (
+                        {allTags.map((tag) => (
                             <Link
                                 key={tag}
                                 href={`/dashboard?tag=${encodeURIComponent(tag)}`}
-                                className={`px-4 py-2 rounded-full text-xs font-bold border transition-all ${activeTag === tag ? 'bg-blue-600 text-white border-blue-600 shadow-md' : 'bg-white text-gray-400 border-gray-100 hover:border-blue-200'}`}
+                                className={`px-4 py-2 rounded-full text-xs font-bold border transition-all ${activeTag === tag ? "bg-blue-600 text-white border-blue-600 shadow-md" : "bg-white text-gray-400 border-gray-100 hover:border-blue-200"}`}
                             >
                                 #{tag}
                             </Link>
@@ -101,24 +126,21 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
                     <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm flex flex-col items-center text-center">
                         <span className="text-2xl mb-1">✅</span>
                         <span className="text-2xl font-black text-gray-900">
-                            {submittedPrayers.length > 0
-                                ? Math.round((submittedPrayers.filter((p: any) => p.isAnswered).length / submittedPrayers.length) * 100)
-                                : 0}%
+                            {insights.answeredRate}%
                         </span>
                         <span className="text-[10px] uppercase tracking-widest font-bold text-gray-400 mt-1">{t.dashboard.answeredRate}</span>
                     </div>
                     <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm flex flex-col items-center text-center">
                         <span className="text-2xl mb-1">🌍</span>
                         <span className="text-2xl font-black text-blue-600">
-                            {submittedPrayers.reduce((acc: number, p: any) => acc + (p.prayedCount || 0), 0)}
+                            {insights.totalPrayedCount}
                         </span>
                         <span className="text-[10px] uppercase tracking-widest font-bold text-gray-400 mt-1">{t.dashboard.prayerImpact}</span>
                     </div>
                     <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm flex flex-col items-center text-center">
                         <span className="text-2xl mb-1">🔥</span>
                         <span className="text-2xl font-black text-orange-500">
-                            {/* Streak logic would go here, for now dummy 3 */}
-                            {submittedPrayers.length > 0 ? 3 : 0}
+                            {insights.consistencyStreak}
                         </span>
                         <span className="text-[10px] uppercase tracking-widest font-bold text-gray-400 mt-1">{t.dashboard.consistencyStreak}</span>
                     </div>
@@ -131,9 +153,9 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
                             <p className="text-sm text-gray-500 italic">{t.dashboard.noRequests}</p>
                         ) : (
                             <div className="space-y-4">
-                                {submittedPrayers.map((p: any) => (
+                                {submittedPrayers.map((p) => (
                                     <div key={p.id} className="bg-white p-5 rounded-[1.5rem] shadow-sm border border-gray-100 space-y-4 relative overflow-hidden">
-                                        {p.isAnswered && (
+                                        {isPrayerAnswered(p) && (
                                             <div className="absolute top-0 right-0 bg-green-500 text-white text-[10px] font-black px-3 py-1 rounded-bl-xl uppercase tracking-widest shadow-sm">
                                                 {t.prayer.prayerAnswered.split("!")[0]}
                                             </div>
@@ -142,7 +164,7 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
 
                                         {p.tags && p.tags.length > 0 && (
                                             <div className="flex flex-wrap gap-2">
-                                                {p.tags.map((tag: string) => (
+                                                {p.tags.map((tag) => (
                                                     <span key={tag} className="bg-blue-50 text-blue-600 text-[10px] font-bold px-2 py-0.5 rounded-full border border-blue-100">
                                                         #{tag}
                                                     </span>
@@ -153,10 +175,9 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
                                         <div className="flex justify-between items-end">
                                             <div className="flex items-center gap-2">
                                                 <Link href={`/p/${p.id}`} className="text-blue-600 font-bold hover:underline text-sm uppercase tracking-wider">{t.dashboard.view} →</Link>
-                                                {p.visibility && p.visibility !== 'public' && (
-                                                    <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest ${p.visibility === 'private' ? 'bg-purple-50 text-purple-600 border border-purple-100' : 'bg-gray-50 text-gray-500 border border-gray-100'
-                                                        }`}>
-                                                        {p.visibility === 'private' ? t.home.visibilityPrivate : t.home.visibilityUnlisted}
+                                                {p.visibility && p.visibility !== "public" && (
+                                                    <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest ${p.visibility === "private" ? "bg-purple-50 text-purple-600 border border-purple-100" : "bg-gray-50 text-gray-500 border border-gray-100"}`}>
+                                                        {p.visibility === "private" ? t.home.visibilityPrivate : t.home.visibilityUnlisted}
                                                     </span>
                                                 )}
                                             </div>
@@ -176,15 +197,20 @@ export default async function DashboardPage(props: { searchParams: Promise<{ tag
                             <p className="text-sm text-gray-500 italic">{t.dashboard.noIntercessions}</p>
                         ) : (
                             <div className="space-y-4">
-                                {intercededPrayers.map((p) => (
-                                    <div key={p.id} className="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
-                                        <p className="text-gray-800 italic mb-3">&quot;{p.text}&quot;</p>
-                                        <div className="flex justify-between items-center text-xs">
-                                            <Link href={`/p/${p.id}`} className="text-blue-600 font-medium hover:underline">{t.dashboard.view}</Link>
-                                            <span className="bg-green-100 text-green-800 px-2 py-1 rounded-full">{t.dashboard.active}</span>
+                                {intercededPrayers.map((p) => {
+                                    const answered = isPrayerAnswered(p);
+                                    return (
+                                        <div key={p.id} className="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
+                                            <p className="text-gray-800 italic mb-3">&quot;{p.text}&quot;</p>
+                                            <div className="flex justify-between items-center text-xs">
+                                                <Link href={`/p/${p.id}`} className="text-blue-600 font-medium hover:underline">{t.dashboard.view}</Link>
+                                                <span className={`px-2 py-1 rounded-full ${answered ? "bg-emerald-100 text-emerald-800" : "bg-green-100 text-green-800"}`}>
+                                                    {answered ? t.prayer.answeredPrayer : t.dashboard.active}
+                                                </span>
+                                            </div>
                                         </div>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         )}
                     </section>

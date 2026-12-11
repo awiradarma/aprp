@@ -1,34 +1,45 @@
-import { NextRequest, NextResponse } from "next/server";
-import { cookies } from "next/headers";
+import { NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/server";
+import { checkRateLimit, RATE_LIMITS } from "@/lib/rateLimit";
+import { getStubUserId } from "@/lib/session";
+import { toDate, type PrayerDoc } from "@/lib/types";
 
-export async function GET(req: NextRequest) {
-    const cookieStore = await cookies();
-    const uuid = cookieStore.get("stub_user_id")?.value;
+export async function GET() {
+    const uuid = await getStubUserId();
 
     if (!uuid) {
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
+    const rateLimit = await checkRateLimit(RATE_LIMITS.exportJournal, uuid);
+    if (!rateLimit.allowed) {
+        return NextResponse.json({ error: "Too Many Requests" }, { status: 429 });
+    }
+
     try {
-        const prayersQuery = await adminDb.collection("prayers").where("requesterId", "==", uuid).get();
-        const prayers = prayersQuery.docs.map(doc => {
-            const data = doc.data();
+        const prayersQuery = await adminDb
+            .collection("prayers")
+            .where("requesterId", "==", uuid)
+            .get();
+
+        const prayers = prayersQuery.docs.map((doc) => {
+            const data = (doc.data() ?? {}) as Partial<PrayerDoc>;
             return {
                 id: doc.id,
                 ...data,
-                createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : data.createdAt,
-                followUps: (data.followUps || []).map((f: any) => ({
+                createdAt: toDate(data.createdAt).toISOString(),
+                answeredAt: data.answeredAt ? toDate(data.answeredAt).toISOString() : undefined,
+                followUps: (data.followUps || []).map((f) => ({
                     ...f,
-                    createdAt: f.createdAt?.toDate ? f.createdAt.toDate().toISOString() : f.createdAt
-                }))
+                    createdAt: toDate(f.createdAt).toISOString(),
+                })),
             };
         });
 
         const exportData = {
             exportDate: new Date().toISOString(),
             userId: uuid,
-            prayers
+            prayers,
         };
 
         const jsonString = JSON.stringify(exportData, null, 2);
@@ -37,7 +48,8 @@ export async function GET(req: NextRequest) {
             status: 200,
             headers: {
                 "Content-Type": "application/json",
-                "Content-Disposition": `attachment; filename="prayer_journal_${new Date().toISOString().split('T')[0]}.json"`,
+                "Content-Disposition": `attachment; filename="prayer_journal_${new Date().toISOString().split("T")[0]}.json"`,
+                "Cache-Control": "no-store, private",
             },
         });
     } catch (error) {

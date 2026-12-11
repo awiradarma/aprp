@@ -1,85 +1,92 @@
 "use server";
-import { cookies } from "next/headers";
 import { nanoid } from "nanoid";
-import { adminDb } from "@/lib/firebase/server";
 import { redirect } from "next/navigation";
-import { getGeohash, jitterCoordinate } from "@/lib/geo";
+import { revalidatePath } from "next/cache";
+import { adminDb, FieldValue } from "@/lib/firebase/server";
+import { geocodeLocation } from "@/lib/geo";
+import { analyzePrayerContent } from "@/lib/moderation";
+import { checkRateLimit, RATE_LIMITS } from "@/lib/rateLimit";
+import { getStubUserId } from "@/lib/session";
+import {
+    sanitizeLocationInput,
+    validateFollowUpNote,
+    validatePrayerText,
+    validateTags,
+    validateVisibility,
+} from "@/lib/validation";
+import type { JitteredCoords, PrayerDoc, PrayerVisibility } from "@/lib/types";
 
 export type PrayerState = {
     error?: string;
     success?: boolean;
 };
 
-export async function submitPrayerAction(prevState: PrayerState, formData: FormData): Promise<PrayerState> {
-    const cookieStore = await cookies();
-    const uuid = cookieStore.get('stub_user_id')?.value;
+export async function submitPrayerAction(
+    _prevState: PrayerState,
+    formData: FormData
+): Promise<PrayerState> {
+    const uuid = await getStubUserId();
 
     if (!uuid) {
         return { error: "unauthorized" };
     }
 
+    const rateLimit = await checkRateLimit(RATE_LIMITS.submitPrayer, uuid);
+    if (!rateLimit.allowed) {
+        return { error: "rateLimited" };
+    }
+
+    let prayerId: string;
+
     try {
-        let text = formData.get("prayerText") as string;
-        const { validatePrayerText } = await import("@/lib/validation");
-        text = validatePrayerText(text);
+        const rawText = formData.get("prayerText");
+        const text = validatePrayerText(typeof rawText === "string" ? rawText : "");
 
-        const locationStr = formData.get("location") as string;
-        let jitteredCoords: { lat: number, lon: number } | null = null;
+        const rawVisibility = formData.get("visibility");
+        const requestedVisibility: PrayerVisibility = validateVisibility(
+            typeof rawVisibility === "string" ? rawVisibility : null
+        );
+
+        const rawTags = formData.get("tags");
+        const tags = validateTags(typeof rawTags === "string" ? rawTags : null);
+
+        const rawLocation = formData.get("location");
+        const sanitizedLocation = sanitizeLocationInput(
+            typeof rawLocation === "string" ? rawLocation : null
+        );
+
+        let jitteredCoords: JitteredCoords | null = null;
         let geohash: string | null = null;
+        let locationString: string | null = sanitizedLocation;
 
-        if (locationStr && locationStr.trim() !== "") {
-            try {
-                // Use OpenStreetMap Nominatim (free, no API key required for server-side use)
-                const nominatimUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(locationStr)}&format=json&limit=1`;
-                const res = await fetch(nominatimUrl, {
-                    method: 'GET',
-                    headers: {
-                        'User-Agent': 'APRP-GII-App/1.0'
-                    },
-                });
-
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data && data.length > 0) {
-                        const rawLat = parseFloat(data[0].lat);
-                        const rawLon = parseFloat(data[0].lon);
-
-                        jitteredCoords = {
-                            lat: jitterCoordinate(rawLat),
-                            lon: jitterCoordinate(rawLon)
-                        };
-                        geohash = getGeohash(jitteredCoords.lat, jitteredCoords.lon, 6);
-                    }
-                }
-            } catch (error) {
-                console.error("Geocoding error:", error);
+        if (sanitizedLocation) {
+            const geocoded = await geocodeLocation(sanitizedLocation);
+            if (geocoded) {
+                jitteredCoords = geocoded.jitteredCoords;
+                geohash = geocoded.geohash;
+                locationString = geocoded.coarseLocation || sanitizedLocation;
             }
         }
 
-        const visibilityInput = (formData.get("visibility") as string) || "public";
-        const tagsInput = (formData.get("tags") as string) || "";
-        const tags = tagsInput.split(",").map(t => t.trim()).filter(t => t !== "");
-
-        // AI Moderation Check
-        const { analyzePrayerContent } = await import("@/lib/moderation");
+        // Two-level moderation check (fail-closed: only explicit "ALLOW" is clean)
         const modResult = await analyzePrayerContent(text);
 
         if (modResult.decision === "REJECT") {
-            throw new Error(modResult.reason || "invalidContent");
+            return { error: modResult.reason || "invalidContent" };
         }
 
-        const moderationStatus = modResult.decision === "FLAG" ? "flagged" : "clean";
-        const visibility = modResult.decision === "FLAG" ? "private" : visibilityInput;
-        const requestedVisibility = visibilityInput; // Always preserve the user's intent
+        const isClean = modResult.decision === "ALLOW";
+        const moderationStatus = isClean ? "clean" : "flagged";
+        const visibility: PrayerVisibility = isClean ? requestedVisibility : "private";
 
-        const prayerId = nanoid(16);
+        prayerId = nanoid(16);
 
-        await adminDb.collection("prayers").doc(prayerId).set({
+        const docData: PrayerDoc = {
             text,
             requesterId: uuid,
             createdAt: new Date(),
             prayedCount: 0,
-            locationString: locationStr || null,
+            locationString,
             jitteredCoords,
             geohash,
             visibility,
@@ -88,37 +95,49 @@ export async function submitPrayerAction(prevState: PrayerState, formData: FormD
             followUps: [],
             moderation: {
                 status: moderationStatus,
-                flaggedReason: modResult.decision === "FLAG" ? modResult.reason : null,
+                flaggedReason: isClean ? null : (modResult.reason ?? "flagged"),
                 requestedVisibility,
-                reviewed: false
-            }
-        });
+                reviewed: false,
+            },
+        };
 
-        // Redirect to the newly created prayer page
-        redirect(`/p/${prayerId}`);
-    } catch (error: any) {
-        if (error.message === "NEXT_REDIRECT") throw error;
+        await adminDb.collection("prayers").doc(prayerId).set(docData as unknown as Record<string, unknown>);
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : "unknownError";
         console.error("Error saving prayer:", error);
-        return { error: error.message };
+        return { error: message };
     }
+
+    // Call redirect outside try/catch so Next.js NEXT_REDIRECT signal propagates cleanly
+    redirect(`/p/${prayerId}`);
 }
 
-export async function addFollowUpAction(prevState: PrayerState, formData: FormData): Promise<PrayerState> {
-    const cookieStore = await cookies();
-    const uuid = cookieStore.get('stub_user_id')?.value;
-    const prayerId = formData.get("prayerId") as string;
-    const note = formData.get("note") as string;
+export async function addFollowUpAction(
+    _prevState: PrayerState,
+    formData: FormData
+): Promise<PrayerState> {
+    const uuid = await getStubUserId();
+    const rawPrayerId = formData.get("prayerId");
+    const rawNote = formData.get("note");
+    const prayerId = typeof rawPrayerId === "string" ? rawPrayerId.trim() : "";
 
-    if (!uuid || !prayerId || !note) {
+    if (!uuid || !prayerId) {
         return { error: "invalidRequest" };
     }
 
+    const rateLimit = await checkRateLimit(RATE_LIMITS.addFollowUp, uuid);
+    if (!rateLimit.allowed) {
+        return { error: "rateLimited" };
+    }
+
     try {
+        const note = validateFollowUpNote(typeof rawNote === "string" ? rawNote : null);
+
         const prayerRef = adminDb.collection("prayers").doc(prayerId);
         const prayerDoc = await prayerRef.get();
 
         if (!prayerDoc.exists) return { error: "notFound" };
-        const prayerData = prayerDoc.data();
+        const prayerData = prayerDoc.data() as unknown as PrayerDoc | undefined;
 
         if (prayerData?.requesterId !== uuid) return { error: "unauthorized" };
 
@@ -126,19 +145,20 @@ export async function addFollowUpAction(prevState: PrayerState, formData: FormDa
             id: nanoid(8),
             text: note,
             createdAt: new Date(),
-            type: 'update'
+            type: "update" as const,
         };
 
         await prayerRef.update({
-            followUps: (prayerData?.followUps || []).concat(followUp)
+            followUps: FieldValue.arrayUnion(followUp),
         });
 
-        const { revalidatePath } = await import("next/cache");
         revalidatePath(`/p/${prayerId}`);
+        revalidatePath("/dashboard");
 
         return { success: true };
-    } catch (error: any) {
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : "unknownError";
         console.error("Error adding follow-up:", error);
-        return { error: error.message };
+        return { error: message };
     }
 }

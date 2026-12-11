@@ -1,7 +1,6 @@
-import { recoverSessionAction } from "../actions/recovery";
-import Link from "next/link";
 import { cookies } from "next/headers";
 import { getTranslations, type Language } from "@/lib/i18n";
+import RecoverForm from "@/components/RecoverForm";
 
 export default async function RecoverPage() {
     const cookieStore = await cookies();
@@ -17,40 +16,7 @@ export default async function RecoverPage() {
                 </div>
 
                 <div className="p-6">
-                    <form action={recoverSessionAction} className="space-y-4">
-                        <div>
-                            <label htmlFor="recoveryCode" className="block text-sm font-medium text-gray-700 mb-1">
-                                {t.recover.prayerKey}
-                            </label>
-                            <input
-                                type="text"
-                                name="recoveryCode"
-                                id="recoveryCode"
-                                required
-                                pattern="[a-zA-Z0-9]{12}"
-                                maxLength={12}
-                                autoCapitalize="none"
-                                autoCorrect="off"
-                                className="w-full font-mono tracking-widest text-center bg-gray-50 text-gray-800 rounded-lg border border-gray-300 px-4 py-3 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-shadow"
-                                placeholder="aBc123XyZ456"
-                            />
-                            <p className="text-[10px] text-center text-gray-400 mt-2 font-medium">
-                                Note: Recovery keys are case-sensitive.
-                            </p>
-                        </div>
-
-                        <button
-                            type="submit"
-                            className="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold flex justify-center py-3 px-4 rounded-lg transition-colors shadow-sm"
-                        >
-                            {t.recover.button}
-                        </button>
-
-                        <div className="text-center mt-4 border-t pt-4 space-y-2">
-                            <Link href="/" className="block text-sm text-blue-600 hover:underline">{t.recover.backHome}</Link>
-                            <Link href="/faq" className="block text-xs text-gray-400 hover:text-blue-500">{t.recover.howAnonymity}</Link>
-                        </div>
-                    </form>
+                    <RecoverForm t={t} />
                 </div>
             </main>
         </div>

@@ -1,7 +1,13 @@
-
 import { adminDb } from "@/lib/firebase/server";
 import { notFound } from "next/navigation";
-import { approvePrayerAction, deletePrayerAction, dismissPrayerAction } from "@/app/actions/admin";
+import {
+    approvePrayerAction,
+    cleanupAbandonedSessionsAction,
+    deletePrayerAction,
+    dismissPrayerAction,
+    verifyAdminKey,
+} from "@/app/actions/admin";
+import type { PrayerDoc, PrayerWithId } from "@/lib/types";
 
 interface Props {
     params: Promise<{ key: string }>;
@@ -10,25 +16,27 @@ interface Props {
 export default async function AdminPage({ params }: Props) {
     const { key } = await params;
 
-    // Verify key
-    const secretDoc = await adminDb.collection("admin_config").doc("secret").get();
-    if (!secretDoc.exists || secretDoc.data()?.key !== key) {
+    // Constant-time key verification + rate limiting
+    try {
+        await verifyAdminKey(key);
+    } catch {
         return notFound();
     }
 
-    // Fetch flagged prayers
-    const snapshot = await adminDb.collection("prayers")
+    // Fetch pending flagged prayers
+    const snapshot = await adminDb
+        .collection("prayers")
         .where("moderation.status", "==", "flagged")
         .orderBy("createdAt", "desc")
         .limit(50)
         .get();
 
-    const flaggedPrayers = snapshot.docs.map(doc => ({
+    const flaggedPrayers: PrayerWithId[] = snapshot.docs.map((doc) => ({
         id: doc.id,
-        ...doc.data()
-    })) as any[];
+        ...(doc.data() as unknown as PrayerDoc),
+    }));
 
-    // Analytics Data
+    // Analytics Data using efficient .count() aggregations (zero full-document reads)
     const now = new Date();
     const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
@@ -43,25 +51,42 @@ export default async function AdminPage({ params }: Props) {
         totalPrayers,
         answeredPrayers,
         publicPrayers,
+        unlistedPrayers,
         privatePrayers,
-        totalIntercessions
+        totalIntercessions,
     ] = await Promise.all([
         adminDb.collection("users").count().get(),
-        adminDb.collection("users").where("lastSeenAt", ">", oneDayAgo).get(),
-        adminDb.collection("users").where("lastSeenAt", ">", sevenDaysAgo).get(),
-        adminDb.collection("users").where("lastSeenAt", ">", thirtyDaysAgo).get(),
-        adminDb.collection("users").where("lastSeenAt", "<", sevenDaysAgo).get(),
+        adminDb.collection("users").where("lastSeenAt", ">", oneDayAgo).count().get(),
+        adminDb.collection("users").where("lastSeenAt", ">", sevenDaysAgo).count().get(),
+        adminDb.collection("users").where("lastSeenAt", ">", thirtyDaysAgo).count().get(),
+        adminDb.collection("users").where("lastSeenAt", "<", sevenDaysAgo).count().get(),
         adminDb.collection("prayers").count().get(),
-        adminDb.collection("prayers").where("answeredAt", "!=", null).get(),
-        adminDb.collection("prayers").where("visibility", "==", "public").get(),
-        adminDb.collection("prayers").where("visibility", "==", "private").get(),
-        adminDb.collection("user_intercessions").count().get()
+        adminDb.collection("prayers").where("isAnswered", "==", true).count().get(),
+        adminDb.collection("prayers").where("visibility", "==", "public").count().get(),
+        adminDb.collection("prayers").where("visibility", "==", "unlisted").count().get(),
+        adminDb.collection("prayers").where("visibility", "==", "private").count().get(),
+        adminDb.collection("user_intercessions").count().get(),
     ]);
 
+    const totalUsersCount = totalUsers.data().count;
+    const active24hCount = activeUsers24h.data().count;
+    const active7dCount = activeUsers7d.data().count;
+    const active30dCount = activeUsers30d.data().count;
+    const staleUsersCount = staleUsers.data().count;
     const totalPrayersCount = totalPrayers.data().count;
-    const intercessionRate = totalPrayersCount > 0
-        ? ((totalIntercessions.data().count / totalPrayersCount) * 100).toFixed(1)
-        : 0;
+    const answeredPrayersCount = answeredPrayers.data().count;
+    const publicPrayersCount = publicPrayers.data().count;
+    const unlistedPrayersCount = unlistedPrayers.data().count;
+    const privatePrayersCount = privatePrayers.data().count;
+    const totalIntercessionsCount = totalIntercessions.data().count;
+
+    const intercessionRate =
+        totalPrayersCount > 0 ? ((totalIntercessionsCount / totalPrayersCount) * 100).toFixed(1) : "0";
+
+    const handleCleanup = async () => {
+        "use server";
+        await cleanupAbandonedSessionsAction(key);
+    };
 
     return (
         <div className="min-h-screen bg-gray-50 p-8 pb-24">
@@ -69,16 +94,12 @@ export default async function AdminPage({ params }: Props) {
                 <header className="mb-12 flex justify-between items-center">
                     <div>
                         <h1 className="text-3xl font-black text-gray-900">🛡️ Admin Shield</h1>
-                        <p className="text-gray-500">Content Moderation & Review Dashboard</p>
+                        <p className="text-gray-500">Content Moderation &amp; Review Dashboard</p>
                     </div>
                     <div className="flex gap-4 items-center">
-                        <form action={async () => {
-                            "use server";
-                            const { cleanupAbandonedSessionsAction } = await import("@/app/actions/admin");
-                            await cleanupAbandonedSessionsAction(key);
-                        }}>
+                        <form action={handleCleanup}>
                             <button className="bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 px-4 py-2 rounded-xl text-sm font-bold transition-colors shadow-sm">
-                                🧹 Clean Stale Sessions ({staleUsers.size})
+                                🧹 Clean Stale Sessions ({staleUsersCount})
                             </button>
                         </form>
                         <div className="bg-red-100 text-red-700 px-4 py-1 rounded-full text-[10px] font-black uppercase tracking-widest shadow-sm border border-red-200">
@@ -90,13 +111,13 @@ export default async function AdminPage({ params }: Props) {
                 <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
                     <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm">
                         <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-1">Total Souls</span>
-                        <div className="text-3xl font-black text-blue-600">{totalUsers.data().count}</div>
-                        <div className="text-[10px] text-green-600 font-bold mt-1">+{activeUsers24h.size} active (24h)</div>
+                        <div className="text-3xl font-black text-blue-600">{totalUsersCount}</div>
+                        <div className="text-[10px] text-green-600 font-bold mt-1">+{active24hCount} active (24h)</div>
                     </div>
                     <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm">
                         <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-1">Total Prayers</span>
                         <div className="text-3xl font-black text-indigo-600">{totalPrayersCount}</div>
-                        <div className="text-[10px] text-indigo-500/60 font-bold mt-1">{answeredPrayers.size} answered</div>
+                        <div className="text-[10px] text-indigo-500/60 font-bold mt-1">{answeredPrayersCount} answered</div>
                     </div>
                     <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm border-l-4 border-l-orange-500">
                         <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-1">Flagged Content</span>
@@ -106,7 +127,7 @@ export default async function AdminPage({ params }: Props) {
                     <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm">
                         <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-1">Engagement</span>
                         <div className="text-3xl font-black text-pink-600">{intercessionRate}%</div>
-                        <div className="text-[10px] text-pink-500/60 font-bold mt-1">{totalIntercessions.data().count} intercessions</div>
+                        <div className="text-[10px] text-pink-500/60 font-bold mt-1">{totalIntercessionsCount} intercessions</div>
                     </div>
                 </div>
 
@@ -119,22 +140,32 @@ export default async function AdminPage({ params }: Props) {
                                 <div className="space-y-3">
                                     <div className="flex items-center justify-between text-xs">
                                         <span className="text-gray-500 font-medium">Public</span>
-                                        <span className="font-black text-gray-900">{publicPrayers.size}</span>
+                                        <span className="font-black text-gray-900">{publicPrayersCount}</span>
                                     </div>
                                     <div className="h-1.5 w-full bg-gray-100 rounded-full overflow-hidden">
                                         <div
                                             className="h-full bg-blue-500"
-                                            style={{ width: `${(publicPrayers.size / (totalPrayersCount || 1)) * 100}%` }}
+                                            style={{ width: `${(publicPrayersCount / (totalPrayersCount || 1)) * 100}%` }}
                                         />
                                     </div>
                                     <div className="flex items-center justify-between text-xs">
-                                        <span className="text-gray-500 font-medium">Shadowed</span>
-                                        <span className="font-black text-gray-900">{privatePrayers.size}</span>
+                                        <span className="text-gray-500 font-medium">Unlisted</span>
+                                        <span className="font-black text-gray-900">{unlistedPrayersCount}</span>
+                                    </div>
+                                    <div className="h-1.5 w-full bg-gray-100 rounded-full overflow-hidden">
+                                        <div
+                                            className="h-full bg-amber-500"
+                                            style={{ width: `${(unlistedPrayersCount / (totalPrayersCount || 1)) * 100}%` }}
+                                        />
+                                    </div>
+                                    <div className="flex items-center justify-between text-xs">
+                                        <span className="text-gray-500 font-medium">Private / Shadowed</span>
+                                        <span className="font-black text-gray-900">{privatePrayersCount}</span>
                                     </div>
                                     <div className="h-1.5 w-full bg-gray-100 rounded-full overflow-hidden">
                                         <div
                                             className="h-full bg-purple-500"
-                                            style={{ width: `${(privatePrayers.size / (totalPrayersCount || 1)) * 100}%` }}
+                                            style={{ width: `${(privatePrayersCount / (totalPrayersCount || 1)) * 100}%` }}
                                         />
                                     </div>
                                 </div>
@@ -144,22 +175,22 @@ export default async function AdminPage({ params }: Props) {
                                 <div className="space-y-3 text-xs">
                                     <div className="flex justify-between">
                                         <span className="text-gray-500 font-medium">24 Hours</span>
-                                        <span className={`font-black ${activeUsers24h.size > 0 ? 'text-green-600' : 'text-gray-400'}`}>
-                                            {activeUsers24h.size} souls
+                                        <span className={`font-black ${active24hCount > 0 ? "text-green-600" : "text-gray-400"}`}>
+                                            {active24hCount} souls
                                         </span>
                                     </div>
                                     <div className="flex justify-between">
                                         <span className="text-gray-500 font-medium">7 Days</span>
-                                        <span className="font-black text-gray-900">{activeUsers7d.size} souls</span>
+                                        <span className="font-black text-gray-900">{active7dCount} souls</span>
                                     </div>
                                     <div className="flex justify-between">
                                         <span className="text-gray-500 font-medium">30 Days</span>
-                                        <span className="font-black text-gray-900">{activeUsers30d.size} souls</span>
+                                        <span className="font-black text-gray-900">{active30dCount} souls</span>
                                     </div>
                                     <div className="mt-4 flex items-center gap-2 bg-gray-50 p-2 rounded-lg border border-gray-100/50">
-                                        <div className={`w-2 h-2 rounded-full ${activeUsers24h.size > 0 ? 'bg-green-500 animate-pulse' : 'bg-gray-300'}`}></div>
+                                        <div className={`w-2 h-2 rounded-full ${active24hCount > 0 ? "bg-green-500 animate-pulse" : "bg-gray-300"}`}></div>
                                         <span className="text-[10px] font-bold text-gray-700 uppercase">
-                                            {activeUsers24h.size > 0 ? 'Live Access' : 'No Recent Activity'}
+                                            {active24hCount > 0 ? "Live Access" : "No Recent Activity"}
                                         </span>
                                     </div>
                                 </div>
@@ -170,7 +201,7 @@ export default async function AdminPage({ params }: Props) {
                                     <div className="bg-gray-50 p-3 rounded-xl border border-gray-100">
                                         <div className="text-[10px] text-gray-400 font-bold uppercase">Stale Session Ratio</div>
                                         <div className="text-xl font-black text-gray-700">
-                                            {((staleUsers.size / (totalUsers.data().count || 1)) * 100).toFixed(0)}%
+                                            {((staleUsersCount / (totalUsersCount || 1)) * 100).toFixed(0)}%
                                         </div>
                                     </div>
                                     <div className="bg-gray-50 p-3 rounded-xl border border-gray-100">
@@ -187,7 +218,7 @@ export default async function AdminPage({ params }: Props) {
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-12">
                     <div className="md:col-span-2 flex flex-col justify-center bg-white p-8 rounded-3xl border border-gray-100 shadow-sm italic text-gray-500 text-sm leading-relaxed">
-                        "For where two or three are gathered together in My name, I am there in the midst of them." — Matthew 18:20
+                        &ldquo;For where two or three are gathered together in My name, I am there in the midst of them.&rdquo; — Matthew 18:20
                     </div>
 
                     <div className="bg-gradient-to-br from-indigo-600 to-blue-700 p-8 rounded-3xl shadow-xl text-white">
@@ -199,11 +230,11 @@ export default async function AdminPage({ params }: Props) {
                             </li>
                             <li className="flex gap-3">
                                 <span>🛡️</span>
-                                <p>Approve prayers to move them from 'Shadowed' (Private) to Public.</p>
+                                <p>Approve prayers to restore their requested visibility.</p>
                             </li>
                             <li className="flex gap-3">
                                 <span>🌍</span>
-                                <p>Discovery feeds exclusively show 'Clean' moderation status content.</p>
+                                <p>Discovery feeds exclusively show &apos;Clean&apos; moderation status content.</p>
                             </li>
                         </ul>
                     </div>
@@ -226,17 +257,14 @@ export default async function AdminPage({ params }: Props) {
                                         Prayer ID: {prayer.id}
                                     </span>
                                     <h3 className="text-lg font-bold text-gray-900 leading-tight">
-                                        "{prayer.text}"
+                                        &ldquo;{prayer.text}&rdquo;
                                     </h3>
                                 </div>
                                 <div className="flex gap-2">
                                     <div className="bg-orange-50 text-orange-600 px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-tight shadow-sm border border-orange-100">
                                         {prayer.moderation?.flaggedReason || "Flagged"}
                                     </div>
-                                    <div className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-tight shadow-sm border ${prayer.moderation?.requestedVisibility === "unlisted" ? "bg-amber-50 text-amber-600 border-amber-100" :
-                                            prayer.moderation?.requestedVisibility === "private" ? "bg-purple-50 text-purple-600 border-purple-100" :
-                                                "bg-blue-50 text-blue-600 border-blue-100"
-                                        }`}>
+                                    <div className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-tight shadow-sm border ${prayer.moderation?.requestedVisibility === "unlisted" ? "bg-amber-50 text-amber-600 border-amber-100" : prayer.moderation?.requestedVisibility === "private" ? "bg-purple-50 text-purple-600 border-purple-100" : "bg-blue-50 text-blue-600 border-blue-100"}`}>
                                         Intent: {prayer.moderation?.requestedVisibility || "Public"}
                                     </div>
                                 </div>

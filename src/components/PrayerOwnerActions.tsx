@@ -19,7 +19,7 @@ export default function PrayerOwnerActions({ prayerId, currentText, isAnswered, 
 
     // Get localized error message (same logic as PrayerForm)
     const getErrorMessage = (errorKey: string) => {
-        const errors = t.faq.errors as any;
+        const errors: Record<string, string> = t.faq.errors;
         let message = errors[errorKey] || errorKey;
         if (errorKey === "tooShort") message = message.replace("{n}", "10");
         if (errorKey === "tooLong") message = message.replace("{n}", "2000");
@@ -39,9 +39,10 @@ export default function PrayerOwnerActions({ prayerId, currentText, isAnswered, 
             setSaved(true);
             setEditing(false);
             setTimeout(() => setSaved(false), 3000);
-        } catch (err: any) {
+        } catch (err: unknown) {
             console.error("Edit error:", err);
-            setError(err.message || "An unexpected error occurred");
+            const message = err instanceof Error ? err.message : "An unexpected error occurred";
+            setError(message);
             setSaving(false);
         }
     };

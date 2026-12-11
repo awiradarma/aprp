@@ -8,7 +8,7 @@ export type TranslationSchema = {
     discover: { title: string; subtitle: string; joinPrayer: string; loadMore: string; loading: string; endOfFeed: string; noPrayers: string; noPrayersSub: string; submitRequest: string; praying: string; justNow: string; mAgo: string; hAgo: string; dAgo: string; };
     dashboard: { title: string; prayerKeyTitle: string; prayerKeyDesc: string; learnAnonymity: string; yourRequests: string; requestsFollowed: string; noRequests: string; noIntercessions: string; view: string; active: string; insightsTitle: string; answeredRate: string; prayerImpact: string; consistencyStreak: string; exportJournal: string; };
     recover: { title: string; subtitle: string; prayerKey: string; button: string; backHome: string; howAnonymity: string; };
-    faq: { title: string; subtitle: string; questions: { q: string; a: string; }[]; errors: { tooShort: string; tooLong: string; invalidContent: string; tooManyLinks: string; repetition: string; justUrl: string; required: string; commercialContent: string; }; };
+    faq: { title: string; subtitle: string; questions: { q: string; a: string; }[]; errors: { tooShort: string; tooLong: string; invalidContent: string; tooManyLinks: string; repetition: string; justUrl: string; required: string; commercialContent: string; rateLimited: string; invalidRecoveryCode: string; recoveryNotFound: string; }; };
 };
 
 export const LANGUAGES: Record<Language, { name: string; flag: string }> = {
@@ -20,7 +20,7 @@ export const LANGUAGES: Record<Language, { name: string; flag: string }> = {
     id: { name: 'Bahasa Indonesia', flag: '🇮🇩' },
 };
 
-const translations = {
+const translations: Record<Language, TranslationSchema> = {
     en: {
         appName: 'Anonymous Prayer',
         nav: { discover: '🌍 Discover', myPrayers: '📿 My Prayers', restoreSession: '🔑 Restore Session', privacyFaq: '🔒 Privacy & FAQ', newRequest: '+ New Prayer' },
@@ -100,7 +100,10 @@ const translations = {
                 repetition: 'Invalid repetitive content detected.',
                 justUrl: 'Prayer content cannot be just a URL.',
                 required: 'Prayer text is required.',
-                commercialContent: 'Commercial advertisements and spam are not permitted.'
+                commercialContent: 'Commercial advertisements and spam are not permitted.',
+                rateLimited: 'Too many requests. Please wait a few minutes before trying again.',
+                invalidRecoveryCode: 'Invalid Prayer Key format. Must be 12 letters or numbers.',
+                recoveryNotFound: 'Prayer Key not found. Please check capitalization and try again.'
             }
         },
     },
@@ -183,7 +186,10 @@ const translations = {
                 repetition: 'Conteúdo repetitivo inválido detectado.',
                 justUrl: 'O conteúdo da oração não pode ser apenas um URL.',
                 required: 'O texto da oração é obrigatório.',
-                commercialContent: 'Anúncios comerciais e spam não são permitidos.'
+                commercialContent: 'Anúncios comerciais e spam não são permitidos.',
+                rateLimited: 'Muitas solicitações. Aguarde alguns minutos antes de tentar novamente.',
+                invalidRecoveryCode: 'Formato de Chave de Oração inválido. Deve ter 12 letras ou números.',
+                recoveryNotFound: 'Chave de Oração não encontrada. Verifique maiúsculas e minúsculas.'
             }
         },
     },
@@ -266,7 +272,10 @@ const translations = {
                 repetition: 'Se ha detectado contenido repetitivo no válido.',
                 justUrl: 'El contenido de la oración no puede ser solo una URL.',
                 required: 'El texto de la oración es obligatorio.',
-                commercialContent: 'No se permiten anuncios comerciales ni spam.'
+                commercialContent: 'No se permiten anuncios comerciales ni spam.',
+                rateLimited: 'Demasiadas solicitudes. Espera unos minutos antes de intentarlo de nuevo.',
+                invalidRecoveryCode: 'Formato de Clave de Oración no válido. Debe tener 12 letras o números.',
+                recoveryNotFound: 'Clave de Oración no encontrada. Verifica mayúsculas y minúsculas.'
             }
         },
     },
@@ -349,7 +358,10 @@ const translations = {
                 repetition: 'Contenu répétitif invalide détecté.',
                 justUrl: 'le contenu de la prière ne peut pas être uniquement une URL.',
                 required: 'Le texte de la prière est requis.',
-                commercialContent: 'Les publicités commerciales et le spam ne sont pas autorisés.'
+                commercialContent: 'Les publicités commerciales et le spam ne sont pas autorisés.',
+                rateLimited: 'Trop de requêtes. Veuillez patienter quelques minutes avant de réessayer.',
+                invalidRecoveryCode: 'Format de Clé de Prière invalide. Doit contenir 12 lettres ou chiffres.',
+                recoveryNotFound: 'Clé de Prière introuvable. Vérifiez les majuscules et réessayez.'
             }
         },
     },
@@ -432,7 +444,10 @@ const translations = {
                 repetition: '유효하지 않은 반복 콘텐츠가 감지되었습니다.',
                 justUrl: '기도 내용은 URL만으로 구성될 수 없습니다.',
                 required: '기도 내용은 필수입니다.',
-                commercialContent: '상업적 광고나 스팸은 허용되지 않습니다.'
+                commercialContent: '상업적 광고나 스팸은 허용되지 않습니다.',
+                rateLimited: '요청이 너무 많습니다. 몇 분 후 다시 시도해 주세요.',
+                invalidRecoveryCode: '기도 키 형식이 올바르지 않습니다. 영문자와 숫자 12자여야 합니다.',
+                recoveryNotFound: '기도 키를 찾을 수 없습니다. 대소문자를 확인해 주세요.'
             }
         },
     },
@@ -515,7 +530,10 @@ const translations = {
                 repetition: 'Konten repetitif tidak valid terdeteksi.',
                 justUrl: 'Konten doa tidak boleh hanya berupa URL.',
                 required: 'Teks doa wajib diisi.',
-                commercialContent: 'Iklan komersial dan spam tidak diperbolehkan.'
+                commercialContent: 'Iklan komersial dan spam tidak diperbolehkan.',
+                rateLimited: 'Terlalu banyak permintaan. Harap tunggu beberapa menit sebelum mencoba lagi.',
+                invalidRecoveryCode: 'Format Kunci Doa tidak valid. Harus 12 huruf atau angka.',
+                recoveryNotFound: 'Kunci Doa tidak ditemukan. Periksa huruf besar/kecil dan coba lagi.'
             }
         },
     },

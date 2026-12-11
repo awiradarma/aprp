@@ -10,7 +10,7 @@ export default function PrayerForm({ t }: { t: T }) {
 
     // Get localized error message
     const getErrorMessage = (errorKey: string) => {
-        const errors = t.faq.errors as any;
+        const errors: Record<string, string> = t.faq.errors;
         let message = errors[errorKey] || errorKey;
 
         // Handle placeholders like {n}

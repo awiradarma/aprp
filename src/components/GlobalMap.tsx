@@ -1,57 +1,90 @@
 "use client";
-import React, { useEffect, useRef, useState } from 'react';
-import maplibregl from 'maplibre-gl';
-import 'maplibre-gl/dist/maplibre-gl.css';
-import { fetchMapPrayers } from '@/app/actions/map';
+import React, { useEffect, useRef, useState } from "react";
+import maplibregl from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { fetchMapPrayers, type MapPrayerMarker } from "@/app/actions/map";
+
+function createMarkerPopupContent(marker: MapPrayerMarker): HTMLElement {
+    const container = document.createElement("div");
+    container.style.padding = "8px";
+    container.style.maxWidth = "200px";
+
+    const quote = document.createElement("p");
+    quote.style.fontSize = "13px";
+    quote.style.fontStyle = "italic";
+    quote.style.color = "#1f2937";
+    quote.textContent = `"${marker.text}"`;
+
+    const link = document.createElement("a");
+    link.href = `/p/${encodeURIComponent(marker.id)}`;
+    link.style.color = "#2563eb";
+    link.style.fontSize = "11px";
+    link.style.fontWeight = "bold";
+    link.style.display = "inline-block";
+    link.style.marginTop = "6px";
+    link.textContent = "Join in Prayer →";
+
+    container.appendChild(quote);
+    container.appendChild(link);
+    return container;
+}
 
 const GlobalMap = () => {
     const mapContainer = useRef<HTMLDivElement>(null);
     const map = useRef<maplibregl.Map | null>(null);
-    const [markers, setMarkers] = useState<any[]>([]);
+    const markerInstances = useRef<maplibregl.Marker[]>([]);
+    const [markers, setMarkers] = useState<MapPrayerMarker[]>([]);
+
+    const apiKey = process.env.NEXT_PUBLIC_AWS_LOCATION_API_KEY;
+    const mapName = process.env.NEXT_PUBLIC_AWS_LOCATION_MAP_NAME;
+    const region = process.env.NEXT_PUBLIC_AWS_LOCATION_REGION;
+    const isMapConfigured = Boolean(apiKey && mapName && region);
 
     useEffect(() => {
-        // Fetch prayers when component mounts
-        fetchMapPrayers().then(setMarkers);
+        let cancelled = false;
+        fetchMapPrayers().then((data) => {
+            if (!cancelled) setMarkers(data);
+        });
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
     useEffect(() => {
-        if (map.current) return; // Initialize map only once
-        if (!mapContainer.current) return;
+        if (!isMapConfigured || !mapContainer.current) return;
 
-        const apiKey = process.env.NEXT_PUBLIC_AWS_LOCATION_API_KEY;
-        const mapName = process.env.NEXT_PUBLIC_AWS_LOCATION_MAP_NAME;
-        const region = process.env.NEXT_PUBLIC_AWS_LOCATION_REGION;
-
-        if (!apiKey || !mapName || !region) {
-            console.error("Missing AWS Location Service UI credentials.");
-            return;
-        }
-
-        // Initialize MapLibre GL JS
-        map.current = new maplibregl.Map({
+        const instance = new maplibregl.Map({
             container: mapContainer.current,
             style: `https://maps.geo.${region}.amazonaws.com/maps/v0/maps/${mapName}/style-descriptor?key=${apiKey}`,
-            center: [0, 20], // Center of world view
+            center: [0, 20],
             zoom: 1.5,
         });
 
-        map.current.addControl(new maplibregl.NavigationControl(), 'top-right');
-
-        // Trigger resize after load to ensure tiles fill the container
-        map.current.on('load', () => {
-            map.current?.resize();
+        instance.addControl(new maplibregl.NavigationControl(), "top-right");
+        instance.on("load", () => {
+            instance.resize();
         });
 
-    }, []);
+        map.current = instance;
 
-    // Update markers when data loads after map is ready
+        return () => {
+            markerInstances.current.forEach((m) => m.remove());
+            markerInstances.current = [];
+            instance.remove();
+            map.current = null;
+        };
+    }, [apiKey, isMapConfigured, mapName, region]);
+
     useEffect(() => {
-        if (!map.current || markers.length === 0) return;
+        const instance = map.current;
+        if (!instance) return;
 
-        const addMarkers = () => {
+        const syncMarkers = () => {
+            markerInstances.current.forEach((m) => m.remove());
+            markerInstances.current = [];
+
             markers.forEach((marker) => {
-                // Use inline styles — Tailwind won't process dynamically created elements
-                const el = document.createElement('div');
+                const el = document.createElement("div");
                 el.style.cssText = `
                     width: 14px; height: 14px;
                     border-radius: 50%;
@@ -61,37 +94,81 @@ const GlobalMap = () => {
                     cursor: pointer;
                     transition: transform 0.2s;
                 `;
-                el.addEventListener('mouseenter', () => { el.style.transform = 'scale(1.5)'; });
-                el.addEventListener('mouseleave', () => { el.style.transform = 'scale(1)'; });
+                el.addEventListener("mouseenter", () => {
+                    el.style.transform = "scale(1.5)";
+                });
+                el.addEventListener("mouseleave", () => {
+                    el.style.transform = "scale(1)";
+                });
 
-                const popup = new maplibregl.Popup({ offset: 25 }).setHTML(
-                    `<div style="padding: 8px; max-width: 200px;">
-                        <p style="font-size: 13px; font-style: italic; color: #1f2937;">"${marker.text}"</p>
-                        <a href="/p/${marker.id}" style="color: #2563eb; font-size: 11px; font-weight: bold; display: inline-block; margin-top: 6px;">Join in Prayer →</a>
-                    </div>`
+                // Use setDOMContent + textContent to prevent Stored XSS
+                const popup = new maplibregl.Popup({ offset: 25 }).setDOMContent(
+                    createMarkerPopupContent(marker)
                 );
 
-                new maplibregl.Marker({ element: el })
+                const created = new maplibregl.Marker({ element: el })
                     .setLngLat([marker.lon, marker.lat])
                     .setPopup(popup)
-                    .addTo(map.current!);
+                    .addTo(instance);
+
+                markerInstances.current.push(created);
             });
         };
 
-        // If the map is already loaded, add markers immediately; otherwise wait
-        if (map.current.loaded()) {
-            addMarkers();
+        if (instance.loaded()) {
+            syncMarkers();
         } else {
-            map.current.on('load', addMarkers);
+            instance.once("load", syncMarkers);
         }
+
+        return () => {
+            instance.off("load", syncMarkers);
+        };
     }, [markers]);
 
     return (
-        <div style={{ position: 'relative', width: '100%', height: '500px', borderRadius: '16px', overflow: 'hidden', boxShadow: '0 4px 12px rgba(0,0,0,0.1)', border: '1px solid #e5e7eb' }}>
-            <div ref={mapContainer} style={{ position: 'absolute', inset: 0 }} />
-            <div style={{ position: 'absolute', top: 16, left: 16, background: 'rgba(255,255,255,0.9)', backdropFilter: 'blur(8px)', padding: '8px 16px', borderRadius: '8px', boxShadow: '0 2px 8px rgba(0,0,0,0.12)', zIndex: 10, pointerEvents: 'none' }}>
-                <h3 style={{ fontSize: '13px', fontWeight: 700, color: '#111827', margin: 0 }}>Global Presence</h3>
-                <p style={{ fontSize: '11px', color: '#2563eb', fontWeight: 600, margin: 0 }}>{markers.length} Active Regions</p>
+        <div
+            style={{
+                position: "relative",
+                width: "100%",
+                height: "500px",
+                borderRadius: "16px",
+                overflow: "hidden",
+                boxShadow: "0 4px 12px rgba(0,0,0,0.1)",
+                border: "1px solid #e5e7eb",
+            }}
+        >
+            {isMapConfigured ? (
+                <div ref={mapContainer} style={{ position: "absolute", inset: 0 }} />
+            ) : (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-blue-50 text-blue-900 p-6 text-center">
+                    <span className="text-4xl mb-2">🌍</span>
+                    <p className="font-bold text-sm">Global Prayer Map</p>
+                    <p className="text-xs text-blue-700/70 mt-1">
+                        {markers.length} active regions praying around the world
+                    </p>
+                </div>
+            )}
+            <div
+                style={{
+                    position: "absolute",
+                    top: 16,
+                    left: 16,
+                    background: "rgba(255,255,255,0.9)",
+                    backdropFilter: "blur(8px)",
+                    padding: "8px 16px",
+                    borderRadius: "8px",
+                    boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+                    zIndex: 10,
+                    pointerEvents: "none",
+                }}
+            >
+                <h3 style={{ fontSize: "13px", fontWeight: 700, color: "#111827", margin: 0 }}>
+                    Global Presence
+                </h3>
+                <p style={{ fontSize: "11px", color: "#2563eb", fontWeight: 600, margin: 0 }}>
+                    {markers.length} Active Regions
+                </p>
             </div>
         </div>
     );

@@ -1,97 +1,114 @@
 "use server";
-import { cookies } from "next/headers";
-import { adminDb, FieldValue } from "@/lib/firebase/server";
 import { revalidatePath } from "next/cache";
-import { jitterCoordinate, getGeohash } from "@/lib/geo";
+import { adminDb, FieldValue } from "@/lib/firebase/server";
+import { geocodeLocation } from "@/lib/geo";
+import { checkRateLimit, RATE_LIMITS } from "@/lib/rateLimit";
+import { getStubUserId } from "@/lib/session";
+import { sanitizeLocationInput } from "@/lib/validation";
+import type { IntercessionDoc, JitteredCoords, PrayerDoc } from "@/lib/types";
 
-export async function intercedeAction(formData: FormData) {
-    const cookieStore = await cookies();
-    const uuid = cookieStore.get('stub_user_id')?.value;
+export async function intercedeAction(formData: FormData): Promise<void> {
+    const uuid = await getStubUserId();
 
     if (!uuid) {
         throw new Error("Unauthorized: No stub user found.");
     }
 
-    const prayerId = formData.get("prayerId") as string;
+    const rawPrayerId = formData.get("prayerId");
+    const prayerId = typeof rawPrayerId === "string" ? rawPrayerId.trim() : "";
     if (!prayerId) {
         throw new Error("Prayer ID is required.");
     }
 
+    const rateLimit = await checkRateLimit(RATE_LIMITS.intercede, uuid);
+    if (!rateLimit.allowed) {
+        throw new Error("rateLimited");
+    }
+
+    // Optional privacy-preserving geocoding before transaction
+    const rawLocation = formData.get("location");
+    const sanitizedLocation = sanitizeLocationInput(
+        typeof rawLocation === "string" ? rawLocation : null
+    );
+    let jitteredCoords: JitteredCoords | null = null;
+    let geohash: string | null = null;
+    let locationString: string | null = sanitizedLocation;
+
+    if (sanitizedLocation) {
+        const geocoded = await geocodeLocation(sanitizedLocation);
+        if (geocoded) {
+            jitteredCoords = geocoded.jitteredCoords;
+            geohash = geocoded.geohash;
+            locationString = geocoded.coarseLocation || sanitizedLocation;
+        }
+    }
+
+    const prayerRef = adminDb.collection("prayers").doc(prayerId);
+    const intercessionId = `${uuid}_${prayerId}`;
+    const intercessionRef = adminDb.collection("user_intercessions").doc(intercessionId);
+
+    let requesterIdToNotify: string | null = null;
+
     try {
-        // 1. Check if user already interceded
-        const intercessionQuery = await adminDb
-            .collection("user_intercessions")
-            .where("userId", "==", uuid)
-            .get();
+        await adminDb.runTransaction(async (tx) => {
+            const [prayerSnap, existingIntercession] = await Promise.all([
+                tx.get(prayerRef),
+                tx.get(intercessionRef),
+            ]);
 
-        const hasInterceded = intercessionQuery.docs.some((doc: any) => doc.data().prayerId === prayerId);
-
-        if (hasInterceded) {
-            return;
-        }
-
-        // 2. Optional: geocode the intercessor's location if provided
-        const locationStr = formData.get("location") as string;
-        let jitteredCoords: { lat: number, lon: number } | null = null;
-        let geohash: string | null = null;
-
-        if (locationStr && locationStr.trim() !== "") {
-            try {
-                const nominatimUrl = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(locationStr)}&format=json&limit=1`;
-                const res = await fetch(nominatimUrl, {
-                    headers: { 'User-Agent': 'APRP-GII-App/1.0' }
-                });
-                if (res.ok) {
-                    const data = await res.json();
-                    if (data && data.length > 0) {
-                        const rawLat = parseFloat(data[0].lat);
-                        const rawLon = parseFloat(data[0].lon);
-                        jitteredCoords = {
-                            lat: jitterCoordinate(rawLat),
-                            lon: jitterCoordinate(rawLon)
-                        };
-                        geohash = getGeohash(jitteredCoords.lat, jitteredCoords.lon, 6);
-                    }
-                }
-            } catch (err) {
-                console.error("Intercessor geocoding error:", err);
+            if (!prayerSnap.exists) {
+                throw new Error("Prayer not found.");
             }
-        }
 
-        // 3. Add intercession record (with optional geo data)
-        const intercessionId = `${uuid}_${prayerId}`;
-        await adminDb.collection("user_intercessions").doc(intercessionId).set({
-            userId: uuid,
-            prayerId: prayerId,
-            createdAt: new Date(),
-            locationString: locationStr || null,
-            jitteredCoords,
-            geohash,
+            const prayerData = prayerSnap.data() as unknown as PrayerDoc;
+
+            // Private prayers cannot be interceded on by non-owners, and owners cannot self-intercede
+            if (prayerData.visibility === "private" || prayerData.requesterId === uuid) {
+                return;
+            }
+
+            // Idempotent: already interceded
+            if (existingIntercession.exists) {
+                return;
+            }
+
+            const intercessionRecord: IntercessionDoc = {
+                userId: uuid,
+                prayerId,
+                createdAt: new Date(),
+                locationString,
+                jitteredCoords,
+                geohash,
+            };
+
+            tx.set(intercessionRef, intercessionRecord as unknown as Record<string, unknown>);
+            tx.update(prayerRef, {
+                prayedCount: FieldValue.increment(1),
+            });
+
+            requesterIdToNotify = prayerData.requesterId;
         });
 
-        // 4. Increment counter
-        await adminDb.collection("prayers").doc(prayerId).update({
-            prayedCount: FieldValue.increment(1),
-        });
-
-        // 5. Notify Requester
-        try {
-            const prayerDoc = await adminDb.collection("prayers").doc(prayerId).get();
-            const requesterId = prayerDoc.data()?.requesterId;
-            if (requesterId && requesterId !== uuid) {
+        // Notify requester outside the transaction
+        if (requesterIdToNotify && requesterIdToNotify !== uuid) {
+            try {
                 const { sendPushNotification } = await import("@/lib/notifications");
                 await sendPushNotification(
-                    requesterId,
+                    requesterIdToNotify,
                     "Someone just prayed for you!",
                     "A fellow believer has interceded for your request. You're not alone."
                 );
+            } catch (pushErr) {
+                console.error("Failed to send push notification:", pushErr);
             }
-        } catch (pushErr) {
-            console.error("Failed to send push notification:", pushErr);
         }
 
         revalidatePath(`/p/${prayerId}`);
-    } catch (error) {
+        revalidatePath("/dashboard");
+    } catch (error: unknown) {
+        if (error instanceof Error && error.message === "Prayer not found.") {
+            throw error;
+        }
         console.error("Error interceding:", error);
         throw new Error("Failed to process intercession.");
     }
