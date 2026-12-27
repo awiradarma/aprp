@@ -202,7 +202,6 @@ function getStore(): MockStore {
             prayers: {},
             users: {},
             user_intercessions: {},
-            admin_config: {},
             rate_limits: {},
         };
     }
@@ -214,7 +213,6 @@ export function resetMockDb(): void {
         prayers: {},
         users: {},
         user_intercessions: {},
-        admin_config: {},
         rate_limits: {},
     };
 }

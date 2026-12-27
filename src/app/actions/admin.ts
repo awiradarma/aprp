@@ -3,7 +3,7 @@ import crypto from "crypto";
 import { revalidatePath } from "next/cache";
 import { adminDb } from "@/lib/firebase/server";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/rateLimit";
-import type { AdminConfigDoc, PrayerDoc } from "@/lib/types";
+import type { PrayerDoc } from "@/lib/types";
 
 function constantTimeEquals(a: string, b: string): boolean {
     const bufA = Buffer.from(a, "utf8");
@@ -25,12 +25,10 @@ export async function verifyAdminKey(key: string): Promise<boolean> {
         throw new Error("Too many requests");
     }
 
-    const doc = await adminDb.collection("admin_config").doc("secret").get();
-    if (!doc.exists) throw new Error("Admin not configured");
+    const expectedKey = process.env.ADMIN_KEY;
+    if (!expectedKey) throw new Error("Admin not configured");
 
-    const data = doc.data() as AdminConfigDoc | undefined;
-    const expectedKey = data?.key;
-    if (!expectedKey || !constantTimeEquals(expectedKey, key)) {
+    if (!constantTimeEquals(expectedKey, key)) {
         throw new Error("Unauthorized");
     }
 

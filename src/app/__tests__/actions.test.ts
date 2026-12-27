@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { adminDb, resetMockDb } from "@/lib/firebase/server";
 
 // Mutable mock state for Next.js request context
@@ -333,9 +333,11 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
 
     describe("admin actions", () => {
         const ADMIN_KEY = "super-secret-admin-key-123";
+        let originalAdminKey: string | undefined;
 
         beforeEach(async () => {
-            await adminDb.collection("admin_config").doc("secret").set({ key: ADMIN_KEY });
+            originalAdminKey = process.env.ADMIN_KEY;
+            process.env.ADMIN_KEY = ADMIN_KEY;
             await adminDb.collection("prayers").doc("flag1").set({
                 text: "Flagged unlisted prayer.",
                 requesterId: OWNER_ID,
@@ -350,9 +352,26 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
             });
         });
 
-        it("rejects wrong keys and accepts valid key", async () => {
+        afterEach(() => {
+            if (originalAdminKey === undefined) {
+                delete process.env.ADMIN_KEY;
+            } else {
+                process.env.ADMIN_KEY = originalAdminKey;
+            }
+        });
+
+        it("rejects missing/wrong keys and accepts valid key", async () => {
+            await expect(verifyAdminKey("")).rejects.toThrow("Unauthorized");
             await expect(verifyAdminKey("wrong-key")).rejects.toThrow("Unauthorized");
             expect(await verifyAdminKey(ADMIN_KEY)).toBe(true);
+        });
+
+        it("throws Admin not configured when ADMIN_KEY is unset or empty", async () => {
+            delete process.env.ADMIN_KEY;
+            await expect(verifyAdminKey(ADMIN_KEY)).rejects.toThrow("Admin not configured");
+
+            process.env.ADMIN_KEY = "";
+            await expect(verifyAdminKey(ADMIN_KEY)).rejects.toThrow("Admin not configured");
         });
 
         it("approve restores requestedVisibility without leaking unlisted to public", async () => {

@@ -74,10 +74,6 @@ export interface IntercessionDoc {
     geohash: string | null;
 }
 
-export interface AdminConfigDoc {
-    key: string;
-}
-
 export function toDate(value: TimestampValue): Date {
     if (!value) return new Date(0);
     if (value instanceof Date) return value;
