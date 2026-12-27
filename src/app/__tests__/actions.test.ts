@@ -17,6 +17,10 @@ const mockCookieStore = {
             mockCookieMap.set(input.name, input.value);
         }
     },
+    delete: (input: string | { name: string; path?: string }) => {
+        const name = typeof input === "string" ? input : input.name;
+        mockCookieMap.delete(name);
+    },
 };
 
 class RedirectSignal extends Error {
@@ -57,8 +61,14 @@ import {
     cleanupAbandonedSessionsAction,
     deletePrayerAction,
     dismissPrayerAction,
-    verifyAdminKey,
+    loginAdminAction,
+    logoutAdminAction,
 } from "@/app/actions/admin";
+import {
+    ADMIN_SESSION_COOKIE,
+    createAdminSession,
+    verifyAdminSession,
+} from "@/lib/adminSession";
 import { fetchDiscoverPrayers } from "@/app/actions/discover";
 import { fetchMapPrayers } from "@/app/actions/map";
 import { trackVisitAction } from "@/app/actions/auth";
@@ -360,22 +370,83 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
             }
         });
 
-        it("rejects missing/wrong keys and accepts valid key", async () => {
-            await expect(verifyAdminKey("")).rejects.toThrow("Unauthorized");
-            await expect(verifyAdminKey("wrong-key")).rejects.toThrow("Unauthorized");
-            expect(await verifyAdminKey(ADMIN_KEY)).toBe(true);
+        it("login with correct key creates a valid session, while wrong key and unset ADMIN_KEY fail", async () => {
+            // Wrong key
+            const badFd = new FormData();
+            badFd.set("key", "wrong-key");
+            const badResult = await loginAdminAction({}, badFd);
+            expect(badResult.error).toBeTruthy();
+            expect(badResult.error).not.toContain("wrong-key");
+            expect(mockCookieMap.has(ADMIN_SESSION_COOKIE)).toBe(false);
+            expect(await verifyAdminSession()).toBe(false);
+
+            // Unset ADMIN_KEY behaves as generic failure (does not crash)
+            delete process.env.ADMIN_KEY;
+            const unsetFd = new FormData();
+            unsetFd.set("key", ADMIN_KEY);
+            const unsetResult = await loginAdminAction({}, unsetFd);
+            expect(unsetResult.error).toBeTruthy();
+            expect(unsetResult.error).not.toContain(ADMIN_KEY);
+            expect(mockCookieMap.has(ADMIN_SESSION_COOKIE)).toBe(false);
+            expect(await verifyAdminSession()).toBe(false);
+
+            // Restore ADMIN_KEY and login with valid key
+            process.env.ADMIN_KEY = ADMIN_KEY;
+            const goodFd = new FormData();
+            goodFd.set("key", ADMIN_KEY);
+            await expect(loginAdminAction({}, goodFd)).rejects.toThrow("NEXT_REDIRECT:/admin");
+            expect(mockCookieMap.has(ADMIN_SESSION_COOKIE)).toBe(true);
+            expect(await verifyAdminSession()).toBe(true);
+
+            // Logout clears cookie and redirects to /admin
+            await expect(logoutAdminAction()).rejects.toThrow("NEXT_REDIRECT:/admin");
+            expect(mockCookieMap.has(ADMIN_SESSION_COOKIE)).toBe(false);
+            expect(await verifyAdminSession()).toBe(false);
         });
 
-        it("throws Admin not configured when ADMIN_KEY is unset or empty", async () => {
-            delete process.env.ADMIN_KEY;
-            await expect(verifyAdminKey(ADMIN_KEY)).rejects.toThrow("Admin not configured");
+        it("rejects moderation actions without a valid session or with expired/tampered cookies", async () => {
+            // No session cookie
+            await expect(approvePrayerAction("flag1")).rejects.toThrow("Unauthorized");
+            await expect(dismissPrayerAction("flag1")).rejects.toThrow("Unauthorized");
+            await expect(deletePrayerAction("flag1")).rejects.toThrow("Unauthorized");
+            await expect(cleanupAbandonedSessionsAction()).rejects.toThrow("Unauthorized");
 
-            process.env.ADMIN_KEY = "";
-            await expect(verifyAdminKey(ADMIN_KEY)).rejects.toThrow("Admin not configured");
+            // Expired cookie
+            await createAdminSession(Date.now() - 13 * 60 * 60 * 1000);
+            expect(await verifyAdminSession()).toBe(false);
+            await expect(approvePrayerAction("flag1")).rejects.toThrow("Unauthorized");
+
+            // Tampered cookie
+            await createAdminSession();
+            const raw = mockCookieMap.get(ADMIN_SESSION_COOKIE)!;
+            const [expiry, sig] = raw.split(".");
+            mockCookieMap.set(ADMIN_SESSION_COOKIE, `${expiry}.${sig.slice(0, -1)}${sig.endsWith("a") ? "b" : "a"}`);
+            expect(await verifyAdminSession()).toBe(false);
+            await expect(deletePrayerAction("flag1")).rejects.toThrow("Unauthorized");
+        });
+
+        it("rate-limits login attempts but not session-authenticated moderation actions", async () => {
+            await createAdminSession();
+            // Session-authenticated actions should not touch adminAccess rate limit
+            await approvePrayerAction("flag1");
+            const rateLimitDocsBeforeLogin = await adminDb.collection("rate_limits").get();
+            expect(rateLimitDocsBeforeLogin.empty).toBe(true);
+
+            // 20 failed login attempts consume adminAccess rate limit; 21st is blocked
+            for (let i = 0; i < 20; i++) {
+                const fd = new FormData();
+                fd.set("key", "wrong-key");
+                expect(await loginAdminAction({}, fd)).toEqual({ error: "Invalid credentials." });
+            }
+            const blockedFd = new FormData();
+            blockedFd.set("key", ADMIN_KEY);
+            const blockedRes = await loginAdminAction({}, blockedFd);
+            expect(blockedRes.error).toContain("Too many");
         });
 
         it("approve restores requestedVisibility without leaking unlisted to public", async () => {
-            await approvePrayerAction(ADMIN_KEY, "flag1");
+            await createAdminSession();
+            await approvePrayerAction("flag1");
             const data = (await adminDb.collection("prayers").doc("flag1").get()).data();
             expect(data?.visibility).toBe("unlisted");
             expect((data?.moderation as { status: string; reviewed: boolean }).status).toBe("clean");
@@ -383,7 +454,8 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
         });
 
         it("dismiss moves moderation.status to dismissed so it leaves the flagged queue", async () => {
-            await dismissPrayerAction(ADMIN_KEY, "flag1");
+            await createAdminSession();
+            await dismissPrayerAction("flag1");
             const data = (await adminDb.collection("prayers").doc("flag1").get()).data();
             expect((data?.moderation as { status: string }).status).toBe("dismissed");
             expect(data?.visibility).toBe("private");
@@ -396,7 +468,8 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
         });
 
         it("delete removes prayer and cleanup removes only inactive empty sessions", async () => {
-            await deletePrayerAction(ADMIN_KEY, "flag1");
+            await createAdminSession();
+            await deletePrayerAction("flag1");
             expect((await adminDb.collection("prayers").doc("flag1").get()).exists).toBe(false);
 
             const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
@@ -410,7 +483,7 @@ describe("Server Actions, API Routes & Privacy Guards", () => {
                 createdAt: oldDate,
             });
 
-            const res = await cleanupAbandonedSessionsAction(ADMIN_KEY);
+            const res = await cleanupAbandonedSessionsAction();
             expect(res.deletedCount).toBe(1);
             expect((await adminDb.collection("users").doc("stale-empty").get()).exists).toBe(false);
             expect((await adminDb.collection("users").doc("stale-with-prayer").get()).exists).toBe(true);

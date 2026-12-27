@@ -1,26 +1,34 @@
 import { adminDb } from "@/lib/firebase/server";
-import { notFound } from "next/navigation";
+import { verifyAdminSession } from "@/lib/adminSession";
 import {
     approvePrayerAction,
     cleanupAbandonedSessionsAction,
     deletePrayerAction,
     dismissPrayerAction,
-    verifyAdminKey,
+    logoutAdminAction,
 } from "@/app/actions/admin";
+import AdminLoginForm from "@/components/AdminLoginForm";
 import type { PrayerDoc, PrayerWithId } from "@/lib/types";
 
-interface Props {
-    params: Promise<{ key: string }>;
-}
+export default async function AdminPage() {
+    const isAuthenticated = await verifyAdminSession();
 
-export default async function AdminPage({ params }: Props) {
-    const { key } = await params;
-
-    // Constant-time key verification + rate limiting
-    try {
-        await verifyAdminKey(key);
-    } catch {
-        return notFound();
+    if (!isAuthenticated) {
+        return (
+            <div className="min-h-screen bg-gray-50 flex flex-col items-center justify-center p-4">
+                <main className="w-full max-w-sm bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden">
+                    <div className="bg-gradient-to-br from-indigo-600 to-blue-700 p-6 text-center text-white">
+                        <h1 className="text-xl font-black">🛡️ Admin Shield</h1>
+                        <p className="text-indigo-100 text-xs mt-1">
+                            Content Moderation &amp; Review Dashboard
+                        </p>
+                    </div>
+                    <div className="p-6">
+                        <AdminLoginForm />
+                    </div>
+                </main>
+            </div>
+        );
     }
 
     // Fetch pending flagged prayers
@@ -85,7 +93,7 @@ export default async function AdminPage({ params }: Props) {
 
     const handleCleanup = async () => {
         "use server";
-        await cleanupAbandonedSessionsAction(key);
+        await cleanupAbandonedSessionsAction();
     };
 
     return (
@@ -100,6 +108,14 @@ export default async function AdminPage({ params }: Props) {
                         <form action={handleCleanup}>
                             <button className="bg-white border border-gray-200 text-gray-600 hover:bg-gray-50 px-4 py-2 rounded-xl text-sm font-bold transition-colors shadow-sm">
                                 🧹 Clean Stale Sessions ({staleUsersCount})
+                            </button>
+                        </form>
+                        <form action={logoutAdminAction}>
+                            <button
+                                type="submit"
+                                className="bg-white border border-gray-200 text-gray-600 hover:bg-red-50 hover:text-red-600 hover:border-red-200 px-4 py-2 rounded-xl text-sm font-bold transition-colors shadow-sm"
+                            >
+                                Log Out
                             </button>
                         </form>
                         <div className="bg-red-100 text-red-700 px-4 py-1 rounded-full text-[10px] font-black uppercase tracking-widest shadow-sm border border-red-200">
@@ -271,17 +287,17 @@ export default async function AdminPage({ params }: Props) {
                             </div>
 
                             <div className="flex gap-2 mt-6">
-                                <form action={approvePrayerAction.bind(null, key, prayer.id)}>
+                                <form action={approvePrayerAction.bind(null, prayer.id)}>
                                     <button className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-xl text-sm font-bold transition-colors shadow-sm">
                                         Approve as {prayer.moderation?.requestedVisibility?.toUpperCase() || "PUBLIC"}
                                     </button>
                                 </form>
-                                <form action={dismissPrayerAction.bind(null, key, prayer.id)}>
+                                <form action={dismissPrayerAction.bind(null, prayer.id)}>
                                     <button className="bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded-xl text-sm font-bold transition-colors">
                                         Keep Private
                                     </button>
                                 </form>
-                                <form action={deletePrayerAction.bind(null, key, prayer.id)}>
+                                <form action={deletePrayerAction.bind(null, prayer.id)}>
                                     <button className="bg-white border border-red-200 text-red-600 hover:bg-red-50 px-4 py-2 rounded-xl text-sm font-bold transition-colors">
                                         Delete
                                     </button>

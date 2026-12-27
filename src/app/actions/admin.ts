@@ -1,42 +1,56 @@
 "use server";
-import crypto from "crypto";
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import {
+    clearAdminSession,
+    constantTimeEquals,
+    createAdminSession,
+    verifyAdminSession,
+} from "@/lib/adminSession";
 import { adminDb } from "@/lib/firebase/server";
 import { checkRateLimit, getClientIp, RATE_LIMITS } from "@/lib/rateLimit";
 import type { PrayerDoc } from "@/lib/types";
 
-function constantTimeEquals(a: string, b: string): boolean {
-    const bufA = Buffer.from(a, "utf8");
-    const bufB = Buffer.from(b, "utf8");
-    if (bufA.length !== bufB.length) {
-        // Perform a dummy comparison of equal length to avoid early-exit timing bias
-        crypto.timingSafeEqual(bufA, bufA);
-        return false;
+export type AdminLoginState = {
+    error?: string;
+};
+
+async function requireAdminSession(): Promise<void> {
+    const valid = await verifyAdminSession();
+    if (!valid) {
+        throw new Error("Unauthorized");
     }
-    return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export async function verifyAdminKey(key: string): Promise<boolean> {
-    if (!key) throw new Error("Unauthorized");
-
+export async function loginAdminAction(
+    _prevState: AdminLoginState,
+    formData: FormData
+): Promise<AdminLoginState> {
     const clientIp = await getClientIp();
     const rateLimit = await checkRateLimit(RATE_LIMITS.adminAccess, clientIp);
     if (!rateLimit.allowed) {
-        throw new Error("Too many requests");
+        return { error: "Too many login attempts. Please try again later." };
     }
 
+    const rawKey = formData.get("key");
+    const key = typeof rawKey === "string" ? rawKey : "";
     const expectedKey = process.env.ADMIN_KEY;
-    if (!expectedKey) throw new Error("Admin not configured");
 
-    if (!constantTimeEquals(expectedKey, key)) {
-        throw new Error("Unauthorized");
+    if (!key || !expectedKey || !constantTimeEquals(expectedKey, key)) {
+        return { error: "Invalid credentials." };
     }
 
-    return true;
+    await createAdminSession();
+    redirect("/admin");
 }
 
-export async function approvePrayerAction(key: string, prayerId: string): Promise<void> {
-    await verifyAdminKey(key);
+export async function logoutAdminAction(): Promise<void> {
+    await clearAdminSession();
+    redirect("/admin");
+}
+
+export async function approvePrayerAction(prayerId: string): Promise<void> {
+    await requireAdminSession();
 
     const prayerRef = adminDb.collection("prayers").doc(prayerId);
     const prayerDoc = await prayerRef.get();
@@ -56,11 +70,11 @@ export async function approvePrayerAction(key: string, prayerId: string): Promis
     revalidatePath("/discover");
     revalidatePath("/");
     revalidatePath(`/p/${prayerId}`);
-    revalidatePath(`/admin/${key}`);
+    revalidatePath("/admin");
 }
 
-export async function dismissPrayerAction(key: string, prayerId: string): Promise<void> {
-    await verifyAdminKey(key);
+export async function dismissPrayerAction(prayerId: string): Promise<void> {
+    await requireAdminSession();
     await adminDb.collection("prayers").doc(prayerId).update({
         "moderation.status": "dismissed",
         "moderation.reviewed": true,
@@ -68,21 +82,21 @@ export async function dismissPrayerAction(key: string, prayerId: string): Promis
         visibility: "private",
     });
 
-    revalidatePath(`/admin/${key}`);
+    revalidatePath("/admin");
     revalidatePath(`/p/${prayerId}`);
 }
 
-export async function deletePrayerAction(key: string, prayerId: string): Promise<void> {
-    await verifyAdminKey(key);
+export async function deletePrayerAction(prayerId: string): Promise<void> {
+    await requireAdminSession();
     await adminDb.collection("prayers").doc(prayerId).delete();
 
     revalidatePath("/discover");
     revalidatePath("/");
-    revalidatePath(`/admin/${key}`);
+    revalidatePath("/admin");
 }
 
-export async function cleanupAbandonedSessionsAction(key: string): Promise<{ deletedCount: number }> {
-    await verifyAdminKey(key);
+export async function cleanupAbandonedSessionsAction(): Promise<{ deletedCount: number }> {
+    await requireAdminSession();
 
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
@@ -125,6 +139,6 @@ export async function cleanupAbandonedSessionsAction(key: string): Promise<{ del
         await batch.commit();
     }
 
-    revalidatePath(`/admin/${key}`);
+    revalidatePath("/admin");
     return { deletedCount };
 }
